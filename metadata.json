@@ -1,0 +1,6 @@
+{
+  "name": "Cắm Hoa Giả Thông Minh",
+  "description": "Ứng dụng di động giúp chụp ảnh bình và hoa giả thật có sẵn để mô phỏng bình hoa hoàn chỉnh kèm hướng dẫn cắm từng bước dễ làm.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
