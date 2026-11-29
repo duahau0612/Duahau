@@ -14,13 +14,14 @@ function createMockEnv(overrides: Partial<WorkerEnv> = {}): WorkerEnv {
   };
 }
 
-test('Cloudflare worker reports native AI binding capability on GET /api/image-provider', async () => {
+test('Cloudflare worker reports native AI binding & Gemini secret status on GET /api/image-provider', async () => {
   const env = createMockEnv({
     AI: {
       async run() {
         return { image: 'abc' };
       },
     },
+    GEMINI_API_KEY: 'test-key-present',
   });
 
   const res = await worker.fetch(new Request('https://example.workers.dev/api/image-provider'), env);
@@ -29,10 +30,32 @@ test('Cloudflare worker reports native AI binding capability on GET /api/image-p
     cloudflareConfigured: boolean;
     cloudflareModel: string;
     defaultProvider: string;
+    geminiConfigured: boolean;
   };
   assert.equal(data.cloudflareConfigured, true);
   assert.equal(data.cloudflareModel, '@cf/black-forest-labs/flux-2-klein-4b');
   assert.equal(data.defaultProvider, 'cloudflare');
+  assert.equal(data.geminiConfigured, true);
+});
+
+test('Cloudflare worker returns clear API_KEY_MISSING error when GEMINI_API_KEY is unset', async () => {
+  const env = createMockEnv();
+
+  const resAnalyze = await worker.fetch(
+    new Request('https://example.workers.dev/api/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        vaseImages: [{ id: 'v1', base64Data: 'AAAA', mimeType: 'image/jpeg' }],
+        flowerImages: [{ id: 'f1', base64Data: 'AAAA', mimeType: 'image/jpeg' }],
+      }),
+    }),
+    env
+  );
+  assert.equal(resAnalyze.status, 500);
+  const body = (await resAnalyze.json()) as { code?: string; error?: string };
+  assert.equal(body.code, 'API_KEY_MISSING');
+  assert.ok(body.error?.includes('GEMINI_API_KEY'));
 });
 
 test('Cloudflare worker validates invalid payloads on /api/analyze and /api/render-image', async () => {

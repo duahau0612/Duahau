@@ -1,4 +1,3 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   buildCloudflareFluxPrompt,
   buildStrictImagePrompt,
@@ -53,9 +52,25 @@ interface EncodedImageInput {
   label?: string;
 }
 
-const TEXT_VISION_MODEL = 'gemini-4-hydrogen';
-const TEXT_VISION_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
-const IMAGE_EDIT_MODEL = 'gemini-3.1-flash-lite-image';
+type GeminiRestPart =
+  | { text: string }
+  | { inlineData: { data: string; mimeType: string } };
+
+// Public Gemini API models first (guaranteed available on external Cloudflare Workers keys),
+// followed by AI Studio aliases as additional fallbacks.
+const TEXT_VISION_MODEL_CHAIN = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+] as const;
+
+const IMAGE_EDIT_MODEL_CHAIN = [
+  'gemini-2.5-flash-image',
+  'gemini-3.1-flash-lite-image',
+] as const;
+
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -93,103 +108,212 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function getAiClient(env: WorkerEnv): GoogleGenAI {
+function getGeminiApiKey(env: WorkerEnv): string {
   const apiKey = (env.GEMINI_API_KEY ?? '').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    const err = new Error('Chưa cấu hình khóa GEMINI_API_KEY trong Cloudflare Workers Secrets.');
-    (err as Error & { statusCode?: number; code?: string }).statusCode = 500;
-    (err as Error & { statusCode?: number; code?: string }).code = 'API_KEY_MISSING';
+    const err = new Error(
+      'Chưa cấu hình biến bí mật GEMINI_API_KEY trong Cloudflare Workers (Settings > Variables and Secrets).'
+    ) as Error & { statusCode?: number; code?: string };
+    err.statusCode = 500;
+    err.code = 'API_KEY_MISSING';
     throw err;
   }
-  return new GoogleGenAI({ apiKey });
+  return apiKey;
 }
 
-function isQuotaExhaustedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
-  return msg.includes('429') || msg.includes('resource_exhausted') || msg.includes('quota');
+interface GeminiHttpError extends Error {
+  httpStatus?: number;
+  apiStatus?: string;
+  code?: string;
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+function createGeminiHttpError(
+  httpStatus: number,
+  apiStatus: string,
+  detail: string
+): GeminiHttpError {
+  const err = new Error(detail || `Gemini HTTP ${httpStatus}`) as GeminiHttpError;
+  err.httpStatus = httpStatus;
+  err.apiStatus = apiStatus;
+  return err;
+}
+
+function shouldFallbackToNextGeminiModel(err: unknown): boolean {
+  const e = err as GeminiHttpError | undefined;
+  const status = e?.httpStatus ?? 0;
+  const msg = (e?.message ?? '').toLowerCase();
+  if (status === 404 || status === 429 || status === 503) return true;
+  if (status === 400 && (msg.includes('model') || msg.includes('thinking') || msg.includes('not found'))) {
+    return true;
+  }
+  return (
+    msg.includes('not_found') ||
+    msg.includes('not found') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota')
+  );
+}
+
+async function callGeminiRest(params: {
+  apiKey: string;
+  model: string;
+  parts: GeminiRestPart[];
+  generationConfig?: Record<string, unknown>;
+}): Promise<{
+  text: string;
+  inlineImages: Array<{ data: string; mimeType: string }>;
+}> {
+  const url = `${GEMINI_API_BASE}/${encodeURIComponent(params.model)}:generateContent`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': params.apiKey,
+    },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: params.parts }],
+      generationConfig: params.generationConfig,
+    }),
+    signal: AbortSignal.timeout(45000),
+  });
+
+  if (!res.ok) {
+    let apiStatus = '';
+    let apiMessage = '';
     try {
-      return await fn();
+      const errBody = (await res.json()) as {
+        error?: { status?: string; message?: string };
+      };
+      apiStatus = errBody.error?.status ?? '';
+      apiMessage = errBody.error?.message ?? '';
+    } catch {
+      // Ignore non-JSON body
+    }
+    throw createGeminiHttpError(res.status, apiStatus, apiMessage || `HTTP ${res.status}`);
+  }
+
+  const data = (await res.json()) as {
+    candidates?: Array<{
+      content?: {
+        parts?: Array<{
+          text?: string;
+          inlineData?: { data?: string; mimeType?: string };
+        }>;
+      };
+    }>;
+  };
+
+  const outParts = data.candidates?.[0]?.content?.parts ?? [];
+  const textChunks: string[] = [];
+  const inlineImages: Array<{ data: string; mimeType: string }> = [];
+
+  for (const part of outParts) {
+    if (typeof part.text === 'string') {
+      textChunks.push(part.text);
+    }
+    if (part.inlineData?.data) {
+      inlineImages.push({
+        data: part.inlineData.data,
+        mimeType: part.inlineData.mimeType || 'image/png',
+      });
+    }
+  }
+
+  return { text: textChunks.join('').trim(), inlineImages };
+}
+
+async function callGeminiWithFallback(params: {
+  apiKey: string;
+  models: readonly string[];
+  parts: GeminiRestPart[];
+  generationConfig?: Record<string, unknown>;
+}) {
+  let lastErr: unknown;
+  for (const model of params.models) {
+    try {
+      return await callGeminiRest({
+        apiKey: params.apiKey,
+        model,
+        parts: params.parts,
+        generationConfig: params.generationConfig,
+      });
     } catch (err) {
       lastErr = err;
-      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-      const isTransient =
-        msg.includes('503') || msg.includes('500') || msg.includes('timeout') || msg.includes('econn');
-      if (!isTransient || attempt === maxAttempts) {
+      if (!shouldFallbackToNextGeminiModel(err)) {
         throw err;
       }
-      await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
     }
   }
   throw lastErr;
 }
 
-async function generateWithTextFallback(
-  ai: GoogleGenAI,
-  contents: unknown,
-  baseConfig: Record<string, unknown>
-) {
-  try {
-    return await withRetry(() =>
-      ai.models.generateContent({
-        model: TEXT_VISION_MODEL,
-        contents: contents as never,
-        config: {
-          ...baseConfig,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        } as never,
-      })
-    );
-  } catch (primaryErr) {
-    if (!isQuotaExhaustedError(primaryErr)) {
-      throw primaryErr;
-    }
-    return await withRetry(() =>
-      ai.models.generateContent({
-        model: TEXT_VISION_FALLBACK_MODEL,
-        contents: contents as never,
-        config: baseConfig as never,
-      })
-    );
+function stripJsonCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('```')) {
+    return trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
   }
+  return trimmed;
 }
 
 interface ClassifiedError {
   status: number;
-  code: 'BILLING_REQUIRED' | 'RATE_LIMIT' | 'API_KEY_INVALID' | 'NETWORK' | 'GENERATION_FAILED';
+  code:
+    | 'API_KEY_MISSING'
+    | 'BILLING_REQUIRED'
+    | 'RATE_LIMIT'
+    | 'API_KEY_INVALID'
+    | 'REGION_UNSUPPORTED'
+    | 'NETWORK'
+    | 'GENERATION_FAILED';
   message: string;
 }
 
 function classifyGeminiError(error: unknown, isImageGeneration = false): ClassifiedError {
+  const custom = error as GeminiHttpError | undefined;
+  if (custom?.code === 'API_KEY_MISSING') {
+    return {
+      status: 500,
+      code: 'API_KEY_MISSING',
+      message: custom.message,
+    };
+  }
+
   const rawMessage = error instanceof Error ? error.message : String(error ?? '');
   const lower = rawMessage.toLowerCase();
+  const httpStatus = custom?.httpStatus ?? 0;
+
+  if (lower.includes('user location is not supported') || custom?.apiStatus === 'FAILED_PRECONDITION') {
+    return {
+      status: 400,
+      code: 'REGION_UNSUPPORTED',
+      message:
+        'Máy chủ đang kết nối từ khu vực chưa được Google Gemini hỗ trợ. Nếu điện thoại đang bật VPN, hãy thử tắt VPN rồi nhấn "Phân tích lại" nhé.',
+    };
+  }
 
   if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
     lower.includes('api_key_invalid') ||
     lower.includes('api key not valid') ||
-    lower.includes('permission_denied') ||
-    lower.includes('403')
+    lower.includes('permission_denied')
   ) {
     return {
       status: 403,
       code: isImageGeneration ? 'BILLING_REQUIRED' : 'API_KEY_INVALID',
       message: isImageGeneration
-        ? 'Mô hình tạo ảnh Gemini cần khóa API có bật thanh toán trong mục Secrets của Cloudflare Workers.'
-        : 'Khóa GEMINI_API_KEY chưa hợp lệ hoặc chưa đủ quyền. Vui lòng kiểm tra lại trong Cloudflare Workers Secrets.',
+        ? 'Mô hình tạo ảnh Gemini cần khóa API có bật thanh toán trong mục Settings > Variables and Secrets của Cloudflare Workers.'
+        : 'Khóa GEMINI_API_KEY trong Cloudflare Workers chưa hợp lệ hoặc chưa đủ quyền. Vui lòng kiểm tra lại tại Settings > Variables and Secrets.',
     };
   }
 
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+  if (httpStatus === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
     return {
       status: 429,
       code: isImageGeneration ? 'BILLING_REQUIRED' : 'RATE_LIMIT',
       message: isImageGeneration
-        ? 'Mô hình tạo ảnh Gemini hiện vượt hạn mức gói miễn phí. Phần hướng dẫn chi tiết bên dưới vẫn sẵn sàng để bạn sử dụng.'
-        : 'Hệ thống đang tạm quá tải lượt gọi AI. Vui lòng đợi vài giây rồi nhấn Thử lại (ảnh của bạn vẫn được giữ nguyên).',
+        ? 'Mô hình tạo ảnh Gemini hiện vượt hạn mức gói miễn phí. Bạn có thể dùng nút Cloudflare AI hoặc xem hướng dẫn từng bước bên dưới.'
+        : 'Khóa Gemini API hiện tạm chạm giới hạn lượt gọi miễn phí. Vui lòng đợi 1 phút rồi nhấn "Phân tích lại" (ảnh của bạn vẫn được giữ nguyên).',
     };
   }
 
@@ -197,22 +321,24 @@ function classifyGeminiError(error: unknown, isImageGeneration = false): Classif
     lower.includes('fetch') ||
     lower.includes('network') ||
     lower.includes('econn') ||
-    lower.includes('timeout')
+    lower.includes('timeout') ||
+    lower.includes('abort')
   ) {
     return {
       status: 503,
       code: 'NETWORK',
       message:
-        'Kết nối mạng đang không ổn định. Ảnh bạn tải lên vẫn được giữ nguyên, hãy nhấn Thử lại sau vài giây.',
+        'Kết nối mạng tới máy chủ AI bị chậm hoặc gián đoạn. Ảnh bạn tải lên vẫn được giữ nguyên, hãy nhấn Thử lại sau vài giây.',
     };
   }
 
+  const safeTag = httpStatus ? ` (mã ${httpStatus})` : '';
   return {
     status: 500,
     code: 'GENERATION_FAILED',
     message: isImageGeneration
-      ? 'Không thể tạo ảnh mô phỏng lúc này. Bạn có thể nhấn "Tạo lại" để thử lại, các ảnh gốc vẫn được giữ nguyên.'
-      : 'Không thể xử lý yêu cầu lúc này. Vui lòng nhấn Thử lại sau giây lát.',
+      ? `Không thể tạo ảnh mô phỏng lúc này${safeTag}. Bạn có thể nhấn "Tạo lại" để thử lại, các ảnh gốc vẫn được giữ nguyên.`
+      : `Không thể xử lý yêu cầu lúc này${safeTag}. Vui lòng kiểm tra lại GEMINI_API_KEY trong Cloudflare Workers Secrets rồi nhấn Thử lại.`,
   };
 }
 
@@ -239,7 +365,9 @@ function createCloudflareError(
   detail: string
 ): Error & { statusCode: number; code: string; isCloudflareError: boolean } {
   const isDailyNeuronQuota =
-    status === 429 || detail.toLowerCase().includes('10,000 neurons') || detail.toLowerCase().includes('quota');
+    status === 429 ||
+    detail.toLowerCase().includes('10,000 neurons') ||
+    detail.toLowerCase().includes('quota');
 
   const message =
     status === 401 || status === 403
@@ -358,7 +486,6 @@ async function renderWithCloudflareWorkersAI(
       );
     });
 
-    // Prefer native Cloudflare Workers AI binding (zero external tokens needed)
     if (cf.hasAiBinding && env.AI) {
       try {
         const formResponse = new Response(form);
@@ -377,7 +504,8 @@ async function renderWithCloudflareWorkersAI(
         continue;
       } catch (aiErr) {
         const detail = aiErr instanceof Error ? aiErr.message : String(aiErr ?? '');
-        const status = detail.toLowerCase().includes('10,000 neurons') || detail.includes('429') ? 429 : 500;
+        const status =
+          detail.toLowerCase().includes('10,000 neurons') || detail.includes('429') ? 429 : 500;
         const wrapped = createCloudflareError(status, model, detail);
         if (wrapped.statusCode === 429 || wrapped.statusCode === 401 || wrapped.statusCode === 403) {
           throw wrapped;
@@ -387,7 +515,6 @@ async function renderWithCloudflareWorkersAI(
       }
     }
 
-    // Fallback to Cloudflare Workers AI REST API when running with API token secrets
     const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cf.accountId)}/ai/run/${model}`;
     let fetchRes: Response;
     try {
@@ -459,7 +586,10 @@ async function handleAnalyze(request: Request, env: WorkerEnv): Promise<Response
     }>(request);
 
     if (!body) {
-      return jsonResponse({ error: 'Dữ liệu gửi lên không hợp lệ hoặc vượt quá giới hạn dung lượng.' }, 400);
+      return jsonResponse(
+        { error: 'Dữ liệu gửi lên không hợp lệ hoặc vượt quá giới hạn dung lượng.' },
+        400
+      );
     }
 
     const { vaseImages, flowerImages } = body;
@@ -470,8 +600,8 @@ async function handleAnalyze(request: Request, env: WorkerEnv): Promise<Response
       return jsonResponse({ error: 'Vui lòng cung cấp ít nhất 1 loại hoa.' }, 400);
     }
 
-    const ai = getAiClient(env);
-    const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [
+    const apiKey = getGeminiApiKey(env);
+    const parts: GeminiRestPart[] = [
       {
         text: [
           'Bạn là nghệ nhân cắm hoa giả giàu kinh nghiệm tại Việt Nam.',
@@ -507,82 +637,86 @@ async function handleAnalyze(request: Request, env: WorkerEnv): Promise<Response
       });
     });
 
-    const response = await generateWithTextFallback(ai, { parts }, {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          vase: {
-            type: Type.OBJECT,
-            properties: {
-              shape: { type: Type.STRING },
-              estimatedHeightCm: { type: Type.NUMBER },
-              mouthWidthCm: { type: Type.NUMBER },
-              color: { type: Type.STRING },
-              material: { type: Type.STRING },
-              pattern: { type: Type.STRING },
-              stabilityNote: { type: Type.STRING },
-            },
-            required: [
-              'shape',
-              'estimatedHeightCm',
-              'mouthWidthCm',
-              'color',
-              'material',
-              'pattern',
-              'stabilityNote',
-            ],
-          },
-          flowers: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
+    const response = await callGeminiWithFallback({
+      apiKey,
+      models: TEXT_VISION_MODEL_CHAIN,
+      parts,
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            vase: {
+              type: 'OBJECT',
               properties: {
-                id: { type: Type.STRING },
-                name: { type: Type.STRING },
-                color: { type: Type.STRING },
-                bloomSize: { type: Type.STRING },
-                flowerForm: { type: Type.STRING },
-                estimatedStemLengthCm: { type: Type.NUMBER },
-                role: { type: Type.STRING },
-                detectedStemCount: { type: Type.INTEGER },
+                shape: { type: 'STRING' },
+                estimatedHeightCm: { type: 'NUMBER' },
+                mouthWidthCm: { type: 'NUMBER' },
+                color: { type: 'STRING' },
+                material: { type: 'STRING' },
+                pattern: { type: 'STRING' },
+                stabilityNote: { type: 'STRING' },
               },
               required: [
-                'id',
-                'name',
+                'shape',
+                'estimatedHeightCm',
+                'mouthWidthCm',
                 'color',
-                'bloomSize',
-                'flowerForm',
-                'estimatedStemLengthCm',
-                'role',
-                'detectedStemCount',
+                'material',
+                'pattern',
+                'stabilityNote',
               ],
             },
-          },
-          qualityIssues: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                targetType: { type: Type.STRING },
-                targetId: { type: Type.STRING },
-                targetLabel: { type: Type.STRING },
-                severity: { type: Type.STRING },
-                issue: { type: Type.STRING },
-                suggestion: { type: Type.STRING },
+            flowers: {
+              type: 'ARRAY',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  id: { type: 'STRING' },
+                  name: { type: 'STRING' },
+                  color: { type: 'STRING' },
+                  bloomSize: { type: 'STRING' },
+                  flowerForm: { type: 'STRING' },
+                  estimatedStemLengthCm: { type: 'NUMBER' },
+                  role: { type: 'STRING' },
+                  detectedStemCount: { type: 'INTEGER' },
+                },
+                required: [
+                  'id',
+                  'name',
+                  'color',
+                  'bloomSize',
+                  'flowerForm',
+                  'estimatedStemLengthCm',
+                  'role',
+                  'detectedStemCount',
+                ],
               },
-              required: ['targetType', 'targetId', 'targetLabel', 'severity', 'issue', 'suggestion'],
             },
+            qualityIssues: {
+              type: 'ARRAY',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  targetType: { type: 'STRING' },
+                  targetId: { type: 'STRING' },
+                  targetLabel: { type: 'STRING' },
+                  severity: { type: 'STRING' },
+                  issue: { type: 'STRING' },
+                  suggestion: { type: 'STRING' },
+                },
+                required: ['targetType', 'targetId', 'targetLabel', 'severity', 'issue', 'suggestion'],
+              },
+            },
+            balanceWarning: { type: 'STRING' },
+            summaryNote: { type: 'STRING' },
           },
-          balanceWarning: { type: Type.STRING },
-          summaryNote: { type: Type.STRING },
+          required: ['vase', 'flowers', 'qualityIssues', 'summaryNote'],
         },
-        required: ['vase', 'flowers', 'qualityIssues', 'summaryNote'],
       },
     });
 
-    const text = (response.text ?? '{}').trim();
-    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const parsed = JSON.parse(stripJsonCodeFences(response.text || '{}')) as Record<string, unknown>;
     const mappedInputs: FlowerInput[] = flowerImages.map((f) => ({
       id: f.id,
       photo: { id: f.id, previewUrl: '', mimeType: f.mimeType, fileName: '' },
@@ -605,11 +739,17 @@ async function handlePlanAndGuide(request: Request, env: WorkerEnv): Promise<Res
       placement?: PlacementLocation;
     }>(request);
 
-    if (!body || !body.analysis || !body.analysis.vase || !Array.isArray(body.analysis.flowers) || body.analysis.flowers.length === 0) {
+    if (
+      !body ||
+      !body.analysis ||
+      !body.analysis.vase ||
+      !Array.isArray(body.analysis.flowers) ||
+      body.analysis.flowers.length === 0
+    ) {
       return jsonResponse({ error: 'Thiếu dữ liệu phân tích bình và hoa để lập kế hoạch.' }, 400);
     }
 
-    const ai = getAiClient(env);
+    const apiKey = getGeminiApiKey(env);
     const { analysis } = body;
     const safeOccasion: OccasionStyle = body.occasion ?? 'phong-khach';
     const safePlacement: PlacementLocation = body.placement ?? 'ban-tra';
@@ -638,110 +778,120 @@ async function handlePlanAndGuide(request: Request, env: WorkerEnv): Promise<Res
       '7. Trong plan.englishVisualPrompt: viết 1 đoạn tiếng Anh ngắn gọn (90–140 từ) mô tả chính xác ảnh mô phỏng để gửi sang mô hình ảnh FLUX.2: bắt buộc nhắc giữ nguyên chiếc bình từ "image 0" (ghi rõ màu sắc, chất liệu, hoa văn bằng tiếng Anh, không đổi sang bình thủy tinh nếu là bình gốm), cắm TẤT CẢ cành hoa và lá từ "image 1", "image 2"... vào TRONG miệng bình (không rải lá lên bàn), ghi đúng màu và số cành từng loại, không thêm hoa màu khác, góc chụp chính diện toàn thân thấy trọn từ đáy bình tới ngọn hoa trên bàn gỗ sáng nền tường trắng kem.',
     ].join('\n');
 
-    const response = await generateWithTextFallback(ai, prompt, {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          plan: {
-            type: Type.OBJECT,
-            properties: {
-              styleName: { type: Type.STRING },
-              shapeCategory: { type: Type.STRING },
-              totalHeightRatio: { type: Type.NUMBER },
-              adjustmentNote: { type: Type.STRING },
-              compositionSummary: { type: Type.STRING },
-              englishVisualPrompt: { type: Type.STRING },
-              placements: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    flowerId: { type: Type.STRING },
-                    flowerName: { type: Type.STRING },
-                    stemsUsed: { type: Type.INTEGER },
-                    role: { type: Type.STRING },
-                    heightRatio: { type: Type.NUMBER },
-                    positionDescription: { type: Type.STRING },
-                    angleDescription: { type: Type.STRING },
+    const response = await callGeminiWithFallback({
+      apiKey,
+      models: TEXT_VISION_MODEL_CHAIN,
+      parts: [{ text: prompt }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            plan: {
+              type: 'OBJECT',
+              properties: {
+                styleName: { type: 'STRING' },
+                shapeCategory: { type: 'STRING' },
+                totalHeightRatio: { type: 'NUMBER' },
+                adjustmentNote: { type: 'STRING' },
+                compositionSummary: { type: 'STRING' },
+                englishVisualPrompt: { type: 'STRING' },
+                placements: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      flowerId: { type: 'STRING' },
+                      flowerName: { type: 'STRING' },
+                      stemsUsed: { type: 'INTEGER' },
+                      role: { type: 'STRING' },
+                      heightRatio: { type: 'NUMBER' },
+                      positionDescription: { type: 'STRING' },
+                      angleDescription: { type: 'STRING' },
+                    },
+                    required: [
+                      'flowerId',
+                      'flowerName',
+                      'stemsUsed',
+                      'role',
+                      'heightRatio',
+                      'positionDescription',
+                      'angleDescription',
+                    ],
                   },
-                  required: [
-                    'flowerId',
-                    'flowerName',
-                    'stemsUsed',
-                    'role',
-                    'heightRatio',
-                    'positionDescription',
-                    'angleDescription',
-                  ],
                 },
               },
+              required: [
+                'styleName',
+                'shapeCategory',
+                'totalHeightRatio',
+                'compositionSummary',
+                'englishVisualPrompt',
+                'placements',
+              ],
             },
-            required: [
-              'styleName',
-              'shapeCategory',
-              'totalHeightRatio',
-              'compositionSummary',
-              'englishVisualPrompt',
-              'placements',
-            ],
-          },
-          guide: {
-            type: Type.OBJECT,
-            properties: {
-              summaryTitle: { type: Type.STRING },
-              prepList: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    name: { type: Type.STRING },
-                    detail: { type: Type.STRING },
-                    category: { type: Type.STRING },
+            guide: {
+              type: 'OBJECT',
+              properties: {
+                summaryTitle: { type: 'STRING' },
+                prepList: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      name: { type: 'STRING' },
+                      detail: { type: 'STRING' },
+                      category: { type: 'STRING' },
+                    },
+                    required: ['name', 'detail', 'category'],
                   },
-                  required: ['name', 'detail', 'category'],
+                },
+                steps: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      title: { type: 'STRING' },
+                      action: { type: 'STRING' },
+                      cutLength: { type: 'STRING' },
+                      placement: { type: 'STRING' },
+                      tiltAngle: { type: 'STRING' },
+                      tip: { type: 'STRING' },
+                    },
+                    required: ['title', 'action', 'cutLength', 'placement', 'tiltAngle', 'tip'],
+                  },
+                },
+                commonMistakes: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      problem: { type: 'STRING' },
+                      quickFix: { type: 'STRING' },
+                    },
+                    required: ['problem', 'quickFix'],
+                  },
+                },
+                naturalShapingTips: {
+                  type: 'ARRAY',
+                  items: { type: 'STRING' },
                 },
               },
-              steps: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    action: { type: Type.STRING },
-                    cutLength: { type: Type.STRING },
-                    placement: { type: Type.STRING },
-                    tiltAngle: { type: Type.STRING },
-                    tip: { type: Type.STRING },
-                  },
-                  required: ['title', 'action', 'cutLength', 'placement', 'tiltAngle', 'tip'],
-                },
-              },
-              commonMistakes: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    problem: { type: Type.STRING },
-                    quickFix: { type: Type.STRING },
-                  },
-                  required: ['problem', 'quickFix'],
-                },
-              },
-              naturalShapingTips: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
+              required: [
+                'summaryTitle',
+                'prepList',
+                'steps',
+                'commonMistakes',
+                'naturalShapingTips',
+              ],
             },
-            required: ['summaryTitle', 'prepList', 'steps', 'commonMistakes', 'naturalShapingTips'],
           },
+          required: ['plan', 'guide'],
         },
-        required: ['plan', 'guide'],
       },
     });
 
-    const text = (response.text ?? '{}').trim();
-    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const parsed = JSON.parse(stripJsonCodeFences(response.text || '{}')) as Record<string, unknown>;
     const { plan, guide } = normalizePlanAndGuidePayload(parsed, analysis);
     return jsonResponse({ plan, guide });
   } catch (error) {
@@ -764,12 +914,23 @@ async function handleRenderImage(request: Request, env: WorkerEnv): Promise<Resp
     }>(request);
 
     if (!body) {
-      return jsonResponse({ error: 'Dữ liệu gửi lên không hợp lệ hoặc vượt quá giới hạn dung lượng.' }, 400);
+      return jsonResponse(
+        { error: 'Dữ liệu gửi lên không hợp lệ hoặc vượt quá giới hạn dung lượng.' },
+        400
+      );
     }
 
     const { vaseImages, flowerImages, analysis, plan, occasion, placement, variationSeed, provider } = body;
-    if (!Array.isArray(vaseImages) || vaseImages.length === 0 || !Array.isArray(flowerImages) || flowerImages.length === 0) {
-      return jsonResponse({ error: 'Thiếu ảnh tham chiếu của bình hoặc hoa để tạo ảnh mô phỏng.' }, 400);
+    if (
+      !Array.isArray(vaseImages) ||
+      vaseImages.length === 0 ||
+      !Array.isArray(flowerImages) ||
+      flowerImages.length === 0
+    ) {
+      return jsonResponse(
+        { error: 'Thiếu ảnh tham chiếu của bình hoặc hoa để tạo ảnh mô phỏng.' },
+        400
+      );
     }
     if (!analysis || !plan) {
       return jsonResponse({ error: 'Thiếu kế hoạch cắm hoa để tạo ảnh.' }, 400);
@@ -798,7 +959,7 @@ async function handleRenderImage(request: Request, env: WorkerEnv): Promise<Resp
       });
     }
 
-    const ai = getAiClient(env);
+    const apiKey = getGeminiApiKey(env);
     const strictPrompt = buildStrictImagePrompt({
       vase: analysis.vase,
       flowers: analysis.flowers,
@@ -808,7 +969,7 @@ async function handleRenderImage(request: Request, env: WorkerEnv): Promise<Resp
       variationSeed: safeSeed,
     });
 
-    const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
+    const parts: GeminiRestPart[] = [];
     vaseImages.forEach((v, idx) => {
       parts.push({
         text: `Ảnh tham chiếu BÌNH GỐC #${idx + 1} (bắt buộc giữ nguyên hình dạng, màu sắc, hoa văn và chất liệu chiếc bình này):`,
@@ -823,7 +984,8 @@ async function handleRenderImage(request: Request, env: WorkerEnv): Promise<Resp
 
     flowerImages.forEach((f, idx) => {
       const flowerInfo = analysis.flowers.find((af) => af.id === f.id) ?? analysis.flowers[idx];
-      const placementInfo = plan.placements.find((pl) => pl.flowerId === f.id) ?? plan.placements[idx];
+      const placementInfo =
+        plan.placements.find((pl) => pl.flowerId === f.id) ?? plan.placements[idx];
       parts.push({
         text: `Ảnh tham chiếu HOA GỐC #${idx + 1} (${flowerInfo?.name ?? `Loại hoa ${idx + 1}`}, dùng đúng ${placementInfo?.stemsUsed ?? flowerInfo?.stemCount ?? 3} cành, giữ nguyên màu sắc, kiểu cánh, lá và kích thước bông):`,
       });
@@ -837,26 +999,18 @@ async function handleRenderImage(request: Request, env: WorkerEnv): Promise<Resp
 
     parts.push({ text: strictPrompt });
 
-    const response = await ai.models.generateContent({
-      model: IMAGE_EDIT_MODEL,
-      contents: { parts },
-      config: {
-        imageConfig: {
-          aspectRatio: '3:4',
-        },
+    const response = await callGeminiWithFallback({
+      apiKey,
+      models: IMAGE_EDIT_MODEL_CHAIN,
+      parts,
+      generationConfig: {
+        responseModalities: ['IMAGE'],
+        imageConfig: { aspectRatio: '3:4' },
       },
     });
 
-    let imageUrl: string | null = null;
-    for (const part of response.candidates?.[0]?.content?.parts ?? []) {
-      if (part.inlineData?.data) {
-        const mime = part.inlineData.mimeType ?? 'image/png';
-        imageUrl = `data:${mime};base64,${part.inlineData.data}`;
-        break;
-      }
-    }
-
-    if (!imageUrl) {
+    const firstImg = response.inlineImages[0];
+    if (!firstImg) {
       return jsonResponse(
         {
           error: 'Mô hình chưa trả về hình ảnh trong lượt này. Bạn hãy nhấn "Tạo lại" để thử lại nhé.',
@@ -866,7 +1020,10 @@ async function handleRenderImage(request: Request, env: WorkerEnv): Promise<Resp
       );
     }
 
-    return jsonResponse({ imageUrl, providerUsed: 'gemini' });
+    return jsonResponse({
+      imageUrl: `data:${firstImg.mimeType};base64,${firstImg.data}`,
+      providerUsed: 'gemini',
+    });
   } catch (error) {
     const customErr = error as Error & {
       statusCode?: number;
@@ -897,10 +1054,16 @@ export default {
 
     if (url.pathname === '/api/image-provider' && request.method === 'GET') {
       const cf = getCloudflareConfig(env);
+      const geminiConfigured = Boolean(
+        env.GEMINI_API_KEY &&
+          env.GEMINI_API_KEY.trim().length > 0 &&
+          env.GEMINI_API_KEY.trim() !== 'MY_GEMINI_API_KEY'
+      );
       return jsonResponse({
         cloudflareConfigured: cf.configured,
         cloudflareModel: cf.effectiveModel,
         defaultProvider: cf.configured ? 'cloudflare' : 'gemini',
+        geminiConfigured,
       });
     }
 
